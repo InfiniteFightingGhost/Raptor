@@ -51,3 +51,7 @@ physics.rasm
 !.noit/public/
 .noit/config.local.json
 .noit/config.backup.*.json
+
+# Vendored NOIT opencode plugin — kept on disk for local use, not tracked.
+# Source of truth lives in a separate repo; do not re-add this copy.
+.opencode/plugins/noit/
