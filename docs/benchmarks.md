@@ -57,7 +57,7 @@ Raw artifacts: `Raptor-runs/2026-11-29/focused/` (`RESULTS.md`, `comparison.md`,
 | Clock | **boost enabled** (`boost=1`), governor string `powersave`, `amd-pstate-epp` EPP=`performance` |
 | Affinity | fixed core, `taskset -c 4` — *not* pinned, *not* clock-locked |
 | Observed freq | ≈4.7–4.9 GHz under load; per-run medians 4.72–4.79 GHz, max sample 4.87 GHz |
-| Throttling | none; `throttled=no` in all five runs, at most one sub-3.5 GHz sample |
+| Throttling | none marked; `throttled=no` in all five runs. Six sub-3.5 GHz samples occurred in total (two in `opt-r1`: 2.312 and 2.311 GHz), but never two consecutively (`max_consecutive_low_samples=1` in every run) |
 
 These numbers are **not comparable** to the 1.09 GHz artifact sets below.
 

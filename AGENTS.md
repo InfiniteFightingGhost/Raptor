@@ -34,7 +34,7 @@ surface). AOT smoke is linux-only; do not run `dotnet publish -r linux-x64` on W
 - `AllowUnsafeBlocks` is on: every new `unsafe`/pointer edit needs a bounds-safety argument.
 - `BytecodeVerifier.cs` is the security boundary (untrusted `.rapt`): any new opcode or
   encoding change MUST extend the verifier + `BytecodeVerifierTests` + disassembler round-trip.
-- Perf claims need numbers: use `Raptor.Benchmarks -- --fast`, MIPS on this box is ~360-660.
+- Perf claims need numbers: use `Raptor.Benchmarks -- --fast`; current measured MIPS (~950 on this boost-enabled Zen 4 box) and its clock/boost caveats are in `docs/benchmarks.md`.
 - Test style: xUnit, file-per-area in `Raptor.Tests/` (e.g. `FusedBranchTests.cs`).
 - Run `Raptor: test (net10, fast)` task after each fix; run `Raptor: format check` before
   declaring done.
