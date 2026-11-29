@@ -5,15 +5,15 @@
 A high-throughput, zero-allocation, register-based virtual machine and scripting pipeline built for .NET 10.0 game engines and systems.
 
 ![.NET 10.0](https://img.shields.io/badge/.NET-10.0-blueviolet?style=flat-square)
-![Performance MIPS](https://img.shields.io/badge/Performance-360--660_MIPS-brightgreen?style=flat-square)
+![Performance MIPS](https://img.shields.io/badge/Performance-~950_MIPS-brightgreen?style=flat-square)
 ![Zero GC](https://img.shields.io/badge/GC-Zero_Managed_Allocations-blue?style=flat-square)
-![FFI Overhead](https://img.shields.io/badge/FFI_Overhead-%3C_5ns_Direct_Call-orange?style=flat-square)
+![FFI Overhead](https://img.shields.io/badge/FFI_Overhead-~5.5ns_Direct_Call-orange?style=flat-square)
 
 ## Overview
 
 Raptor is a register-based virtual machine and scripting engine for .NET 10.0, designed for game engine hot loops. It includes RaptorScript (a high-level language), an optimizing compiler with source maps, a CLI toolchain, and a C# VM interpreter.
 
-To avoid GC allocations during interpretation, registers are restricted to 64-bit doubles and pinned via `GCHandle` (256 virtual registers accessed through raw pointers, bypassing bounds checks and GC pressure). This architecture yields execution throughput between 360 and 660+ MIPS on consumer hardware.
+To avoid GC allocations during interpretation, registers are restricted to 64-bit doubles and pinned via `GCHandle` (256 virtual registers accessed through raw pointers, bypassing bounds checks and GC pressure). On a boost-enabled Zen 4 core at ~4.8 GHz this dispatches one VM instruction every ~1.05 ns, i.e. **≈950 MIPS** ([method and caveats](#instruction-throughput)).
 
 ## Installation
 
@@ -120,44 +120,106 @@ The FFI system automatically generates autocomplete JSON files (`-api.json`) lis
 | Language | Lua 5.2 | Lua 5.4 | JavaScript (ES6+) | Lua 5.1 | RaptorScript / Assembly |
 | Runtime Environment | Pure C# (Managed) | C# Bindings + Native C | Pure C# (Managed) | Native C / Assembly | Pure C# (Unsafe/Managed) |
 | Instruction Architecture | Register-based VM | Register-based VM | AST Interpreter / VM | Register-based VM | Register-based VM |
-| Execution Performance | ~15–35 MIPS | ~120–200 MIPS | ~10–25 MIPS | ~100–150 MIPS (No JIT) | 360–660+ MIPS |
-| Garbage Collector (GC) pressure | High (Tables / Closures) | Low (High on P/Invoke FFI) | High (AST / Heap Objects) | None (Native C Heap) | Zero Managed GC Allocations |
-| FFI Call Overhead | High (~200 ns call cost) | High (~570 ns P/Invoke) | High (~300 ns call cost) | Low (~10–20 ns in Native C) | Low (< 5 ns direct call cost) |
+| Execution Performance | 10.5× slower than Raptor | 1.42× slower than Raptor | 23.3× slower than Raptor | ~100–150 MIPS (No JIT, external ref) | ≈950 MIPS (1.05 ns / VM instruction) |
+| Garbage Collector (GC) pressure | High (Tables / Closures) | Low (High on P/Invoke FFI) | High (AST / Heap Objects) | None (Native C Heap) | Zero managed allocations on the hot path |
+| FFI Call Overhead | ~274 ns per call | ~510 ns per call | ~411 ns per call | Low (~10–20 ns in Native C, external ref) | ~15 ns per call (same harness); ~5.5 ns direct-bound |
 | AOT / IL2CPP Compatibility | Excellent | Complex (Requires native libs) | Excellent | Restricted (W^X on iOS/Consoles) | Full (.NET native support) |
 | Memory Locality | Managed heap objects | Medium (C-structs) | Managed heap objects | High (C-structs) | High (GCHandle-pinned registers) |
 
-> **Note**: Benchmark comparisons for MoonSharp, NLua, and Jint are captured directly in `.NET 10.0` via `Raptor.Benchmarks`. Unlike general-purpose script engines that manage dynamic table objects and metatables on the heap, Raptor restricts registers to 64-bit doubles to achieve zero-GC execution in hot game loops.
+> **Note**: The MoonSharp, NLua, and Jint columns come from a single `Raptor.Benchmarks` comparison run on .NET 10.0.1 dated **2026-09-27** (`build/Raptor.Benchmarks/BenchmarkDotNet.Artifacts.prev-223929/results/`), measured on the same machine at a reported 1.09 GHz. They were **not re-measured** for the 2026-11-29 run; speed multiples are Fibonacci (n=30) wall-clock ratios and call costs are mean ÷ 10,000 calls. Unlike general-purpose script engines that manage dynamic table objects and metatables on the heap, Raptor restricts registers to 64-bit doubles to achieve zero-GC execution in hot game loops. The reflection FFI fallback (arity ≥ 5) does allocate — see Benchmarks below.
 >
 > **\*LuaJIT Note**: LuaJIT is included as an external native C reference. While LuaJIT's Trace JIT compiler generates raw machine code for pure math loops in C environments, its JIT mode is restricted on iOS and console platforms due to OS W^X security policies.
 
 ## Performance & Benchmarks
 
-Captured on AMD Ryzen 7 (Zen 4 Architecture), .NET 10.0.1, Arch Linux.
+Everything below is read from the artifacts in `Raptor-runs/2026-11-29/focused/` unless a row explicitly says otherwise.
 
-### High-Frequency Gameplay Workloads
+**Environment.** AMD Ryzen 7 260 (Zen 4, 8C/16T), 16 logical CPUs, .NET 10.0.1, Arch Linux, BenchmarkDotNet 0.15.8, job `RaptorJob(IterationCount=15, LaunchCount=3, WarmupCount=5)`. **Boost was enabled and the process was restricted to a fixed core** (`taskset -c 4`) — the clock was *not* pinned and frequency scaling was *not* disabled. `scaling_governor` reads `powersave`, but the driver is `amd-pstate-epp` with `energy_performance_preference=performance` and `boost=1`; the core held **≈4.7–4.9 GHz under load** (per-run medians 4.72–4.79 GHz, highest sample 4.87 GHz, from the per-run `freq-samples.txt`).
 
-| Benchmark | Timing (μs) | Workload Details |
-| :--- | :--- | :--- |
-| ECS Entity Update | 20.79 μs | Updates positions (`px`, `py`) using velocities and delta time for 1,000 entities (20.79 ns per entity). |
-| BFS Grid Pathfinding | 13.25 μs | Executes a wavefront path search on a 16x16 grid to locate target node. |
-| Dialogue Condition Tree | 82.90 μs | Evaluates nested quest state and gold balance conditions 10,000 times (8.29 ns per evaluation). |
-| Inventory Rarity Sort | 49.88 μs | Selection Sort sorting 100 inventory loot items by rarity. |
+**Protocol.** One uninterrupted session, five runs back-to-back, with no suspend and no throttle event (`throttled=no` in every `meta.txt`). These numbers are **not comparable** to the earlier 1.09 GHz artifact set (`build/Raptor.Benchmarks/BenchmarkDotNet.Artifacts.prev-223929`, 2026-09-27). The base→opt A/B was **replicated twice** and is reported as the median of the two rounds; the HEAD absolute table is a **single pass**.
 
-### Instruction Latency
-Opcode execution latencies inside the interpreter loop:
+### HEAD absolute — `20a0da0`
 
-| Instruction | Latency (ns) | Execution Notes |
-| :--- | :--- | :--- |
-| LOADC | 0.89 ns | Load constant into register |
-| SUB | 0.92 ns | Floating-point subtraction |
-| MOVE | 1.10 ns | Register-to-register copy |
-| MUL | 1.27 ns | Floating-point multiplication |
-| DIV | 1.45 ns | Floating-point division |
-| SQRT | 1.50 ns | Hardware-accelerated square root |
-| ADD | 1.52 ns | Floating-point addition |
-| JUMP | 1.53 ns | Unconditional PC offset branch |
-| RAND | 2.43 ns | Custom bit-shifted Xorshift32 PRNG |
-| FISR | 5.68 ns | Double-precision Fast Inverse Square Root |
+| Benchmark | Mean | Notes |
+| :--- | ---: | :--- |
+| `HotPath.RunFast_Fibonacci` | 429.14 μs | linear Fibonacci loop |
+| `HotPath.RunFast_Physics` | 188.25 μs | |
+| `HotPath.RunFast_MonteCarlo` | 1.812 ms | |
+| `HotPath.RunFast_Ecs` | 23.51 μs | |
+| `OperandEncoding.RegisterOperands` | 316.20 μs | |
+| `OperandEncoding.ConstantOperands` | 423.60 μs | |
+| `OperandEncoding.MixedOperands` | 366.80 μs | |
+| `CallStack.CallStack_Depth_10` | 885.86 μs | 10,000 × depth-10 recursion |
+| `CallStack.CallStack_Depth_30` | 2.430 ms | 10,000 × depth-30 recursion |
+| `CallStack.Ffi_TypedWrapper` | 72.93 μs | 10k calls → 7.3 ns / call |
+| `CallStack.Ffi_DirectBind` | 59.45 μs | 10k calls → 5.9 ns / call |
+| `CallStack.Ffi_DirectOverhead` | 55.01 μs | 10k calls → 5.5 ns / call |
+| `CallStack.Ffi_InternalCall` | 84.00 μs | 10k calls → 8.4 ns / call |
+| `FfiArities.FfiCallByArity(Arity=0)` | 59.74 μs | 10k calls → 6.0 ns / call |
+| `FfiArities.FfiCallByArity(Arity=1)` | 61.53 μs | 10k calls → 6.2 ns / call |
+| `FfiArities.FfiCallByArity(Arity=8)` | 1.161 ms | 10k calls → 116 ns / call |
+| `Throughput.Fibonacci_Legacy` | 1.05 ns / instr | |
+| `Throughput.Fibonacci_Fused` | 1.24 ns / instr | |
+| `FusedBranch.Loop_LegacyCompareJump` | 327.00 μs | |
+| `FusedBranch.Loop_FusedBranch` | 335.50 μs | |
+
+Each FFI row is a 10,000-call program, so "ns / call" is mean ÷ 10,000 and includes the `CALL` dispatch and the `FOR` loop increment, not just the host-side invoke. Every row allocates 0 B except `FfiCallByArity(Arity=8)`, which takes the reflection fallback (2,160,000 B per 10k calls).
+
+### Instruction throughput
+
+`ThroughputBenchmark` measures a linear Fibonacci loop at a fixed, asserted VM-instruction count, so BDN's mean is nanoseconds per *dispatched VM instruction* (`head-absolute.md`). The conversion is the one documented in the benchmark:
+
+```text
+VM MIPS = 1000 / Mean(ns)   →   1000 / 1.05 ns = ≈952 MIPS
+```
+
+At the 4.79 GHz median sample that is ≈5.0 cycles per dispatched instruction. Two caveats keep this honest: it is a **single pass** on one core, and this VM is memory-layout sensitive ([details](docs/benchmarks.md#memory-layout-sensitivity)), so ±15% between process launches is normal. The figure is a per-core single-thread number, not a system aggregate.
+
+### base → opt — `d631e3c` → `6df28ec`
+
+Median of two rounds from `comparison.md`; negative = opt faster. This A/B is the **combined** fusion + PC-in-register + base-pointer work, *not* Phase 2 alone.
+
+| Suite | Benchmark | Median Δ |
+| :--- | :--- | ---: |
+| HotPath | Fibonacci | **−28.94%** |
+| HotPath | Physics | **−27.35%** |
+| HotPath | MonteCarlo | **−9.41%** |
+| HotPath | Ecs | **−7.60%** |
+| OperandEncoding | RegisterOperands | **−21.82%** |
+| OperandEncoding | ConstantOperands | **−14.75%** |
+| OperandEncoding | MixedOperands | **−13.98%** |
+| CallStack | Depth_10 | **−13.19%** |
+| CallStack | Depth_30 | **−12.23%** |
+| CallStack | Ffi_TypedWrapper | **−19.10%** |
+| CallStack | Ffi_DirectBind | **−12.85%** |
+| CallStack | Ffi_InternalCall | **−12.38%** |
+| FfiArities | Arity=0 | −7.21% |
+| FfiArities | Arity=1 | −7.34% |
+| FfiArities | Arity=8 | −7.92% |
+
+Every row above exceeded the combined BenchmarkDotNet `Error` of both variants in **both** rounds. `Ffi_Fallback` (−0.34%; −3.67% then +2.99%) and `FfiArities` at arity 2–6 did not reproduce and are not claims. `FusedBranch` and `Throughput` do not exist at base `d631e3c`, so they have no base→opt delta.
+
+### Fused branch
+
+Fusing the compare and the jump removes one dispatch per loop iteration: **299,996 → 249,998 VM instructions (−16.7%)** for the same loop, asserted at setup by `ThroughputBenchmark.AssertInstructionCount` via `VirtualMachine.RunProfile`.
+
+That is an instruction-count reduction, not a wall-clock win. At HEAD the fused loop is 335.5 μs against 327.0 μs for the compare+jump loop — **+2.6%, inside the combined error**, on a ~330 μs loop — and fused throughput is 1.24 ns/instr against 1.05 ns/instr. The wall-clock win only appeared on the older 2026-09-27 build (634.7 μs → 508.8 μs there); do not carry that number forward.
+
+### Not re-measured at HEAD
+
+These suites were outside the 2026-11-29 filter. The values are the **2026-09-27** artifacts (1.09 GHz) and are shown only so they are dated rather than silently current:
+
+| Workload | Time | Artifact |
+| :--- | ---: | :--- |
+| `Gameplay_EcsUpdate` (1,000 entities) | 33.36 μs | `GameplayBenchmark` |
+| `Gameplay_GridPathfinding` (16×16 BFS) | 20.99 μs | `GameplayBenchmark` |
+| `Gameplay_DialogueTree` (10,000 evals) | 116.04 μs | `GameplayBenchmark` |
+| `Gameplay_InventorySort` (100 items) | 77.03 μs | `GameplayBenchmark` |
+| `Benchmark_RayTracerSingleFrame` (32×32) | 11.00 μs | `VmBenchmarks` |
+
+The allocation column in `head-absolute.md` is the other thing worth reading twice: `CallStack.Ffi_Fallback` allocates 1.44 MB per 10k calls and `FfiCallByArity` at arity ≥ 5 allocates 1.44–2.16 MB per 10k calls, because those paths go through reflection. Zero-allocation claims apply to the interpreter hot loop and to FFI arity 0–4.
+
+There is no current instruction-latency table: the last measured per-opcode costs are from July 2026 and disagree with the September artifacts (FISR ~3.4× faster, `SUB` ~65% slower over that interval), and no 2026-11-29 run repeated them. See [the dated baseline](docs/benchmarks.md#version-baseline-history) instead of treating old opcode latencies as current.
 
 ## Architectural Features
 
@@ -172,14 +234,14 @@ _regPtr = (double*)_regHandle.AddrOfPinnedObject();
 This avoids per-frame GC allocations and bypasses array bounds checks in the interpreter loop.
 
 ### Fused Loop Control (`FOR` Super-Instruction)
-Compiles loop increments, comparisons, and branches into a single two-word `FOR` super-instruction, reducing interpreter loop dispatch overhead by 50%.
+Compiles loop increments, comparisons, and branches into a single two-word `FOR` super-instruction, halving loop-control dispatches (four instructions to two).
 
 ### GCHandle Pinning
 Bypasses array boundary checks in the interpreter loop by pinning managed bytecode, constants, heap, and register arrays via `GCHandle.Alloc(..., Pinned)` at initialization for direct pointer indexing throughout execution.
 
 ## Embedded Raytracer
 
-A double-precision 3D raytracer implemented in assembly, rendering a camera viewport orbiting a reflective sphere in 8.2 μs per frame.
+A double-precision 3D raytracer implemented in assembly, rendering a camera viewport orbiting a reflective sphere. A 32×32 single frame measured 11.00 μs (2026-09-27 artifact, not re-measured at HEAD).
 
 ![Orbit Animation](https://raw.githubusercontent.com/InfiniteFightingGhost/Raptor/main/orbit.gif)
 
