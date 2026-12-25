@@ -42,13 +42,13 @@ namespace Raptor
         public OpCode Op => (OpCode)(Value & OpCodeMask);
         public byte A => (byte)((Value >> AShift) & AMask);
         public ushort B => (ushort)((Value >> BShift) & BMask);
-        public ushort C => (ushort)((Value >> CShift) & CMask);
-        public uint Bx => (Value >> BShift) & BxMask;
+        public ushort C => (ushort)(Value >> CShift);
+        public uint Bx => Value >> BShift;
         private const int sBx17Bias = 65535;
-        public int sBx17 => (int)((Value >> BShift) & sBx17Mask) - sBx17Bias;
+        public int sBx17 => (int)(Value >> BShift) - sBx17Bias;
 
         private const int sBx25Bias = 16777215;
-        public int sBx25 => (int)((Value >> AShift) & sBx25Mask) - sBx25Bias;
+        public int sBx25 => (int)(Value >> AShift) - sBx25Bias;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Instruction CreateABC(OpCode op, byte a, ushort b, ushort c)

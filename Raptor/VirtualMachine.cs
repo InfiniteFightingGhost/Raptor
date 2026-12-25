@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Text;
 
 namespace Raptor
@@ -47,13 +51,15 @@ namespace Raptor
             new delegate* managed<ref VMState, void>[1024];
         private readonly double[] _registers = new double[256];
 
-        // GCHandles for pinning arrays to avoid hot-path fixed blocks
-        private System.Runtime.InteropServices.GCHandle _instHandle;
-        private System.Runtime.InteropServices.GCHandle _constHandle;
-        private System.Runtime.InteropServices.GCHandle _methodsHandle;
-        private System.Runtime.InteropServices.GCHandle _heapHandle;
-        private System.Runtime.InteropServices.GCHandle _outBufferHandle;
-        private System.Runtime.InteropServices.GCHandle _regHandle;
+        // GCHandles for pinning non-arena arrays to avoid hot-path fixed blocks
+        private GCHandle _methodsHandle;
+        private GCHandle _heapHandle;
+        private GCHandle _outBufferHandle;
+
+        // 4K-aligned native arena holding registers (+0x000), constants (+0x800),
+        // and instructions (+0xC00+) at disjoint 4K-page offsets to eliminate 4K aliasing.
+        private byte* _arenaPtr;
+        private nuint _arenaCapacity;
 
         private uint* _instPtr;
         private double* _constPtr;
@@ -64,39 +70,50 @@ namespace Raptor
 
         private void FreeHandles()
         {
-            if (_instHandle.IsAllocated)
-                _instHandle.Free();
-            if (_constHandle.IsAllocated)
-                _constHandle.Free();
             if (_methodsHandle.IsAllocated)
                 _methodsHandle.Free();
             if (_heapHandle.IsAllocated)
                 _heapHandle.Free();
             if (_outBufferHandle.IsAllocated)
                 _outBufferHandle.Free();
-            if (_regHandle.IsAllocated)
-                _regHandle.Free();
+        }
+
+        private void FreeArena()
+        {
+            if (_arenaPtr != null)
+            {
+                NativeMemory.AlignedFree(_arenaPtr);
+                _arenaPtr = null;
+                _arenaCapacity = 0;
+                _regPtr = null;
+                _constPtr = null;
+                _instPtr = null;
+            }
         }
 
         public void Dispose()
         {
             FreeHandles();
+            FreeArena();
             GC.SuppressFinalize(this);
         }
 
         ~VirtualMachine()
         {
             FreeHandles();
+            FreeArena();
         }
 
         public void SetRegister(int index, double value)
         {
             _registers[index] = value;
+            if (_regPtr != null)
+                _regPtr[index] = value;
         }
 
         public double GetRegister(int index)
         {
-            return _registers[index];
+            return _regPtr != null ? _regPtr[index] : _registers[index];
         }
 
         public void RegisterHostMethod(ushort methodIndex, HostFFIDelegate del)
@@ -185,7 +202,8 @@ namespace Raptor
         ///</summary>
         public void LoadProgram(VMChunk chunk)
         {
-            FreeHandles();
+            if (_methodsHandle.IsAllocated)
+                _methodsHandle.Free();
             Array.Clear(_registers, 0, _registers.Length);
 
             _instructions = chunk.Instructions;
@@ -200,37 +218,58 @@ namespace Raptor
                 }
             }
 
-            _instHandle = System.Runtime.InteropServices.GCHandle.Alloc(
-                _instructions,
-                System.Runtime.InteropServices.GCHandleType.Pinned
-            );
-            _constHandle = System.Runtime.InteropServices.GCHandle.Alloc(
-                _constants,
-                System.Runtime.InteropServices.GCHandleType.Pinned
-            );
-            _methodsHandle = System.Runtime.InteropServices.GCHandle.Alloc(
-                _methods,
-                System.Runtime.InteropServices.GCHandleType.Pinned
-            );
-            _heapHandle = System.Runtime.InteropServices.GCHandle.Alloc(
-                _heap,
-                System.Runtime.InteropServices.GCHandleType.Pinned
-            );
-            _outBufferHandle = System.Runtime.InteropServices.GCHandle.Alloc(
-                _outBuffer,
-                System.Runtime.InteropServices.GCHandleType.Pinned
-            );
-            _regHandle = System.Runtime.InteropServices.GCHandle.Alloc(
-                _registers,
-                System.Runtime.InteropServices.GCHandleType.Pinned
-            );
+            // Place registers (+0x000, 2 KB), constants (+0x800), and instructions (+0xC00+)
+            // inside a single 4096-byte-aligned native arena so their low-12-bit 4K offsets
+            // are disjoint and cannot trigger false store-to-load (4K aliasing) stalls.
+            const nuint regBytes = 256 * sizeof(double); // 0x000..0x7FF
+            const nuint constOffset = 2048; // 0x800
+            nuint constBytes = (nuint)_constants.Length * sizeof(double);
+            nuint instBytes = (nuint)_instructions.Length * sizeof(uint);
+            nuint instOffset = (constOffset + constBytes + 63u) & ~(nuint)63u;
+            if (instOffset < 3072) // 0xC00
+                instOffset = 3072;
+            nuint totalBytes = instOffset + instBytes;
+            if (totalBytes < 4096)
+                totalBytes = 4096;
 
-            _instPtr = (uint*)_instHandle.AddrOfPinnedObject();
-            _constPtr = (double*)_constHandle.AddrOfPinnedObject();
+            if (_arenaPtr == null || _arenaCapacity < totalBytes)
+            {
+                FreeArena();
+                _arenaPtr = (byte*)NativeMemory.AlignedAlloc(totalBytes, 4096);
+                _arenaCapacity = totalBytes;
+            }
+
+            _regPtr = (double*)_arenaPtr;
+            _constPtr = (double*)(_arenaPtr + constOffset);
+            _instPtr = (uint*)(_arenaPtr + instOffset);
+
+            NativeMemory.Clear(_regPtr, regBytes);
+            if (_constants.Length > 0)
+            {
+                new ReadOnlySpan<double>(_constants).CopyTo(
+                    new Span<double>(_constPtr, _constants.Length)
+                );
+            }
+            if (_instructions.Length > 0)
+            {
+                new ReadOnlySpan<uint>(_instructions).CopyTo(
+                    new Span<uint>(_instPtr, _instructions.Length)
+                );
+            }
+
+            _methodsHandle = GCHandle.Alloc(_methods, GCHandleType.Pinned);
             _methodsPtr = (uint*)_methodsHandle.AddrOfPinnedObject();
-            _heapPtr = (byte*)_heapHandle.AddrOfPinnedObject();
-            _outBufferPtr = (char*)_outBufferHandle.AddrOfPinnedObject();
-            _regPtr = (double*)_regHandle.AddrOfPinnedObject();
+
+            if (!_heapHandle.IsAllocated)
+            {
+                _heapHandle = GCHandle.Alloc(_heap, GCHandleType.Pinned);
+                _heapPtr = (byte*)_heapHandle.AddrOfPinnedObject();
+            }
+            if (!_outBufferHandle.IsAllocated)
+            {
+                _outBufferHandle = GCHandle.Alloc(_outBuffer, GCHandleType.Pinned);
+                _outBufferPtr = (char*)_outBufferHandle.AddrOfPinnedObject();
+            }
         }
 
         ///<summary>
@@ -245,12 +284,17 @@ namespace Raptor
         ///read by the <c>catch</c>). The local is deliberately never referenced from the <c>catch</c>
         ///block: a local used in an exception handler is forced to memory, which would undo this.
         ///</remarks>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public unsafe ExecutionResult RunFast()
         {
             double* RegPtr = _regPtr;
             uint* ip = _instPtr;
             double* reg = _regPtr;
             double* cst = _constPtr;
+            nint cstDiff = (nint)cst - (nint)reg;
+            // Store (gas - 1) so each branch only needs a single macro-fused `--gasRemaining == 0`
+            // check (preserving exact `gas <= 1` panic semantics, including when _gas == 0 or 1).
+            ulong gas = _gas > 1 ? _gas - 1 : 0;
             StackFrame* framePtr = stackalloc StackFrame[32];
             {
                 *(uint*)_heapPtr = 0xFFFFFFFF;
@@ -276,7 +320,9 @@ namespace Raptor
                 {
                     while (true)
                     {
-                        Instruction instruction = new Instruction(*ip++);
+                        uint raw = *ip;
+                        ip++;
+                        Instruction instruction = new Instruction(raw);
                         switch (instruction.Op)
                         {
                             case OpCode.LOADC:
@@ -292,16 +338,16 @@ namespace Raptor
                                 ExecuteSwap(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.ADD:
-                                ExecuteAdd(instruction, ref state, reg, cst);
+                                ExecuteAdd(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.SUB:
-                                ExecuteSub(instruction, ref state, reg, cst);
+                                ExecuteSub(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.MUL:
-                                ExecuteMul(instruction, ref state, reg, cst);
+                                ExecuteMul(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.DIV:
-                                ExecuteDiv(instruction, ref state, ip, reg, cst);
+                                ExecuteDiv(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.POW:
                                 ExecutePow(instruction, ref state, reg, cst);
@@ -313,15 +359,22 @@ namespace Raptor
                                 ExecuteFisr(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.JUMP:
-                                ExecuteJump(instruction, ref state, ref ip);
+                                ExecuteJump(instruction, ref state, ref ip, ref gas);
                                 break;
                             case OpCode.CALL:
-                                ExecuteCallOrFFI(instruction, ref state, ref ip, this);
-                                reg = state.RegPtr;
+                                ExecuteCallOrFFI(
+                                    instruction,
+                                    ref state,
+                                    ref ip,
+                                    ref gas,
+                                    ref reg,
+                                    this
+                                );
+                                cstDiff = (nint)cst - (nint)reg;
                                 break;
                             case OpCode.RETURN:
-                                ExecuteReturn(instruction, ref state, ref ip);
-                                reg = state.RegPtr;
+                                ExecuteReturn(instruction, ref state, ref ip, ref reg);
+                                cstDiff = (nint)cst - (nint)reg;
                                 break;
                             case OpCode.PRINT:
                                 ExecutePrint(instruction, ref state, reg, cst);
@@ -330,17 +383,18 @@ namespace Raptor
                                 ExecutePrintA(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.EQ:
-                                ExecuteEq(instruction, ref state, ref ip, reg, cst);
+                                ExecuteEq(instruction, ref state, ref ip, reg, cstDiff);
                                 break;
                             case OpCode.LT:
-                                ExecuteLt(instruction, ref state, ref ip, reg, cst);
+                                ExecuteLt(instruction, ref state, ref ip, reg, cstDiff);
                                 break;
                             case OpCode.LE:
-                                ExecuteLe(instruction, ref state, ref ip, reg, cst);
+                                ExecuteLe(instruction, ref state, ref ip, reg, cstDiff);
                                 break;
                             case OpCode.HALT:
                                 ExecuteHalt(instruction, ref state, reg, cst);
                                 _rngState = state.RngState;
+                                new ReadOnlySpan<double>(RegPtr, 256).CopyTo(_registers);
 
                                 return new ExecutionResult
                                 {
@@ -354,40 +408,40 @@ namespace Raptor
                                 ExecuteRand(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.FOR:
-                                ExecuteFor(instruction, ref state, ref ip, reg, cst);
+                                ExecuteFor(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                             case OpCode.NEWARR:
                                 ExecuteNewArray(instruction, ref state, ip, reg, cst);
                                 break;
                             case OpCode.SETARR:
-                                ExecuteSetArray(instruction, ref state, ip, reg, cst);
+                                ExecuteSetArray(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.SETARRA:
-                                ExecuteSetArrayASCII(instruction, ref state, ip, reg, cst);
+                                ExecuteSetArrayASCII(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.GETARR:
-                                ExecuteGetArray(instruction, ref state, ip, reg, cst);
+                                ExecuteGetArray(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.GETARRA:
-                                ExecuteGetArrayASCII(instruction, ref state, ip, reg, cst);
+                                ExecuteGetArrayASCII(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.FREEARR:
                                 ExecuteFreeArray(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.BINAND:
-                                ExecuteBinaryAnd(instruction, ref state, reg, cst);
+                                ExecuteBinaryAnd(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINOR:
-                                ExecuteBinaryOr(instruction, ref state, reg, cst);
+                                ExecuteBinaryOr(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINXOR:
-                                ExecuteBinaryXor(instruction, ref state, reg, cst);
+                                ExecuteBinaryXor(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINLSH:
-                                ExecuteBinaryLeftShift(instruction, ref state, reg, cst);
+                                ExecuteBinaryLeftShift(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINRSH:
-                                ExecuteBinaryRightShift(instruction, ref state, reg, cst);
+                                ExecuteBinaryRightShift(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.MOD:
                                 ExecuteMod(instruction, ref state, ip, reg, cst);
@@ -396,13 +450,13 @@ namespace Raptor
                                 ExecuteLenArray(instruction, ref state, ip, reg, cst);
                                 break;
                             case OpCode.JLT:
-                                ExecuteJlt(instruction, ref state, ref ip, reg, cst);
+                                ExecuteJlt(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                             case OpCode.JLE:
-                                ExecuteJle(instruction, ref state, ref ip, reg, cst);
+                                ExecuteJle(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                             case OpCode.JEQ:
-                                ExecuteJeq(instruction, ref state, ref ip, reg, cst);
+                                ExecuteJeq(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                         }
                     }
@@ -447,6 +501,10 @@ namespace Raptor
             uint* ip = _instPtr;
             double* reg = _regPtr;
             double* cst = _constPtr;
+            nint cstDiff = (nint)cst - (nint)reg;
+            // Store (gas - 1) so each branch only needs a single macro-fused `--gasRemaining == 0`
+            // check (preserving exact `gas <= 1` panic semantics, including when _gas == 0 or 1).
+            ulong gas = _gas > 1 ? _gas - 1 : 0;
             StackFrame* framePtr = stackalloc StackFrame[32];
             {
                 *(uint*)_heapPtr = 0xFFFFFFFF;
@@ -491,16 +549,16 @@ namespace Raptor
                                 ExecuteSwap(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.ADD:
-                                ExecuteAdd(instruction, ref state, reg, cst);
+                                ExecuteAdd(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.SUB:
-                                ExecuteSub(instruction, ref state, reg, cst);
+                                ExecuteSub(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.MUL:
-                                ExecuteMul(instruction, ref state, reg, cst);
+                                ExecuteMul(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.DIV:
-                                ExecuteDiv(instruction, ref state, ip, reg, cst);
+                                ExecuteDiv(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.POW:
                                 ExecutePow(instruction, ref state, reg, cst);
@@ -512,15 +570,22 @@ namespace Raptor
                                 ExecuteFisr(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.JUMP:
-                                ExecuteJump(instruction, ref state, ref ip);
+                                ExecuteJump(instruction, ref state, ref ip, ref gas);
                                 break;
                             case OpCode.CALL:
-                                ExecuteCallOrFFI(instruction, ref state, ref ip, this);
-                                reg = state.RegPtr;
+                                ExecuteCallOrFFI(
+                                    instruction,
+                                    ref state,
+                                    ref ip,
+                                    ref gas,
+                                    ref reg,
+                                    this
+                                );
+                                cstDiff = (nint)cst - (nint)reg;
                                 break;
                             case OpCode.RETURN:
-                                ExecuteReturn(instruction, ref state, ref ip);
-                                reg = state.RegPtr;
+                                ExecuteReturn(instruction, ref state, ref ip, ref reg);
+                                cstDiff = (nint)cst - (nint)reg;
                                 break;
                             case OpCode.PRINT:
                                 ExecutePrint(instruction, ref state, reg, cst);
@@ -529,17 +594,18 @@ namespace Raptor
                                 ExecutePrintA(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.EQ:
-                                ExecuteEq(instruction, ref state, ref ip, reg, cst);
+                                ExecuteEq(instruction, ref state, ref ip, reg, cstDiff);
                                 break;
                             case OpCode.LT:
-                                ExecuteLt(instruction, ref state, ref ip, reg, cst);
+                                ExecuteLt(instruction, ref state, ref ip, reg, cstDiff);
                                 break;
                             case OpCode.LE:
-                                ExecuteLe(instruction, ref state, ref ip, reg, cst);
+                                ExecuteLe(instruction, ref state, ref ip, reg, cstDiff);
                                 break;
                             case OpCode.HALT:
                                 ExecuteHalt(instruction, ref state, reg, cst);
                                 _rngState = state.RngState;
+                                new ReadOnlySpan<double>(RegPtr, 256).CopyTo(_registers);
 
                                 return new ExecutionResult
                                 {
@@ -555,40 +621,40 @@ namespace Raptor
                                 ExecuteRand(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.FOR:
-                                ExecuteFor(instruction, ref state, ref ip, reg, cst);
+                                ExecuteFor(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                             case OpCode.NEWARR:
                                 ExecuteNewArray(instruction, ref state, ip, reg, cst);
                                 break;
                             case OpCode.SETARR:
-                                ExecuteSetArray(instruction, ref state, ip, reg, cst);
+                                ExecuteSetArray(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.SETARRA:
-                                ExecuteSetArrayASCII(instruction, ref state, ip, reg, cst);
+                                ExecuteSetArrayASCII(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.GETARR:
-                                ExecuteGetArray(instruction, ref state, ip, reg, cst);
+                                ExecuteGetArray(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.GETARRA:
-                                ExecuteGetArrayASCII(instruction, ref state, ip, reg, cst);
+                                ExecuteGetArrayASCII(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.FREEARR:
                                 ExecuteFreeArray(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.BINAND:
-                                ExecuteBinaryAnd(instruction, ref state, reg, cst);
+                                ExecuteBinaryAnd(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINOR:
-                                ExecuteBinaryOr(instruction, ref state, reg, cst);
+                                ExecuteBinaryOr(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINXOR:
-                                ExecuteBinaryXor(instruction, ref state, reg, cst);
+                                ExecuteBinaryXor(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINLSH:
-                                ExecuteBinaryLeftShift(instruction, ref state, reg, cst);
+                                ExecuteBinaryLeftShift(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINRSH:
-                                ExecuteBinaryRightShift(instruction, ref state, reg, cst);
+                                ExecuteBinaryRightShift(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.MOD:
                                 ExecuteMod(instruction, ref state, ip, reg, cst);
@@ -597,13 +663,13 @@ namespace Raptor
                                 ExecuteLenArray(instruction, ref state, ip, reg, cst);
                                 break;
                             case OpCode.JLT:
-                                ExecuteJlt(instruction, ref state, ref ip, reg, cst);
+                                ExecuteJlt(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                             case OpCode.JLE:
-                                ExecuteJle(instruction, ref state, ref ip, reg, cst);
+                                ExecuteJle(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                             case OpCode.JEQ:
-                                ExecuteJeq(instruction, ref state, ref ip, reg, cst);
+                                ExecuteJeq(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                         }
                     }
@@ -651,6 +717,10 @@ namespace Raptor
             uint* ip = _instPtr;
             double* reg = _regPtr;
             double* cst = _constPtr;
+            nint cstDiff = (nint)cst - (nint)reg;
+            // Store (gas - 1) so each branch only needs a single macro-fused `--gasRemaining == 0`
+            // check (preserving exact `gas <= 1` panic semantics, including when _gas == 0 or 1).
+            ulong gas = _gas > 1 ? _gas - 1 : 0;
             StackFrame* framePtr = stackalloc StackFrame[32];
             {
                 *(uint*)_heapPtr = 0xFFFFFFFF;
@@ -680,7 +750,12 @@ namespace Raptor
                     {
                         Instruction instruction = new Instruction(*ip++);
                         state.Ip = ip; // keep the debugger-facing snapshot current
+                        state.RegPtr = reg;
+                        state.Gas = gas + 1;
                         onInstructionExecuted?.Invoke(ref state, instruction);
+                        reg = state.RegPtr;
+                        cstDiff = (nint)cst - (nint)reg;
+                        gas = state.Gas > 1 ? state.Gas - 1 : 0;
 
                         switch (instruction.Op)
                         {
@@ -697,16 +772,16 @@ namespace Raptor
                                 ExecuteSwap(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.ADD:
-                                ExecuteAdd(instruction, ref state, reg, cst);
+                                ExecuteAdd(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.SUB:
-                                ExecuteSub(instruction, ref state, reg, cst);
+                                ExecuteSub(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.MUL:
-                                ExecuteMul(instruction, ref state, reg, cst);
+                                ExecuteMul(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.DIV:
-                                ExecuteDiv(instruction, ref state, ip, reg, cst);
+                                ExecuteDiv(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.POW:
                                 ExecutePow(instruction, ref state, reg, cst);
@@ -718,15 +793,22 @@ namespace Raptor
                                 ExecuteFisr(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.JUMP:
-                                ExecuteJump(instruction, ref state, ref ip);
+                                ExecuteJump(instruction, ref state, ref ip, ref gas);
                                 break;
                             case OpCode.CALL:
-                                ExecuteCallOrFFI(instruction, ref state, ref ip, this);
-                                reg = state.RegPtr;
+                                ExecuteCallOrFFI(
+                                    instruction,
+                                    ref state,
+                                    ref ip,
+                                    ref gas,
+                                    ref reg,
+                                    this
+                                );
+                                cstDiff = (nint)cst - (nint)reg;
                                 break;
                             case OpCode.RETURN:
-                                ExecuteReturn(instruction, ref state, ref ip);
-                                reg = state.RegPtr;
+                                ExecuteReturn(instruction, ref state, ref ip, ref reg);
+                                cstDiff = (nint)cst - (nint)reg;
                                 break;
                             case OpCode.PRINT:
                                 ExecutePrint(instruction, ref state, reg, cst);
@@ -735,18 +817,19 @@ namespace Raptor
                                 ExecutePrintA(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.EQ:
-                                ExecuteEq(instruction, ref state, ref ip, reg, cst);
+                                ExecuteEq(instruction, ref state, ref ip, reg, cstDiff);
                                 break;
                             case OpCode.LT:
-                                ExecuteLt(instruction, ref state, ref ip, reg, cst);
+                                ExecuteLt(instruction, ref state, ref ip, reg, cstDiff);
                                 break;
                             case OpCode.LE:
-                                ExecuteLe(instruction, ref state, ref ip, reg, cst);
+                                ExecuteLe(instruction, ref state, ref ip, reg, cstDiff);
                                 break;
                             case OpCode.HALT:
                                 stopwatch.Stop();
                                 ExecuteHalt(instruction, ref state, reg, cst);
                                 _rngState = state.RngState;
+                                new ReadOnlySpan<double>(RegPtr, 256).CopyTo(_registers);
                                 Console.Error.WriteLine(
                                     $"Debug Execution time:{stopwatch.ElapsedMilliseconds} ms ({stopwatch.ElapsedTicks} ticks, {(stopwatch.Elapsed.Ticks / 10.0):F1} us)"
                                 );
@@ -763,40 +846,40 @@ namespace Raptor
                                 ExecuteRand(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.FOR:
-                                ExecuteFor(instruction, ref state, ref ip, reg, cst);
+                                ExecuteFor(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                             case OpCode.NEWARR:
                                 ExecuteNewArray(instruction, ref state, ip, reg, cst);
                                 break;
                             case OpCode.SETARR:
-                                ExecuteSetArray(instruction, ref state, ip, reg, cst);
+                                ExecuteSetArray(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.SETARRA:
-                                ExecuteSetArrayASCII(instruction, ref state, ip, reg, cst);
+                                ExecuteSetArrayASCII(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.GETARR:
-                                ExecuteGetArray(instruction, ref state, ip, reg, cst);
+                                ExecuteGetArray(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.GETARRA:
-                                ExecuteGetArrayASCII(instruction, ref state, ip, reg, cst);
+                                ExecuteGetArrayASCII(instruction, ref state, ip, reg, cstDiff);
                                 break;
                             case OpCode.FREEARR:
                                 ExecuteFreeArray(instruction, ref state, reg, cst);
                                 break;
                             case OpCode.BINAND:
-                                ExecuteBinaryAnd(instruction, ref state, reg, cst);
+                                ExecuteBinaryAnd(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINOR:
-                                ExecuteBinaryOr(instruction, ref state, reg, cst);
+                                ExecuteBinaryOr(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINXOR:
-                                ExecuteBinaryXor(instruction, ref state, reg, cst);
+                                ExecuteBinaryXor(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINLSH:
-                                ExecuteBinaryLeftShift(instruction, ref state, reg, cst);
+                                ExecuteBinaryLeftShift(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.BINRSH:
-                                ExecuteBinaryRightShift(instruction, ref state, reg, cst);
+                                ExecuteBinaryRightShift(instruction, ref state, reg, cstDiff);
                                 break;
                             case OpCode.MOD:
                                 ExecuteMod(instruction, ref state, ip, reg, cst);
@@ -805,13 +888,13 @@ namespace Raptor
                                 ExecuteLenArray(instruction, ref state, ip, reg, cst);
                                 break;
                             case OpCode.JLT:
-                                ExecuteJlt(instruction, ref state, ref ip, reg, cst);
+                                ExecuteJlt(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                             case OpCode.JLE:
-                                ExecuteJle(instruction, ref state, ref ip, reg, cst);
+                                ExecuteJle(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                             case OpCode.JEQ:
-                                ExecuteJeq(instruction, ref state, ref ip, reg, cst);
+                                ExecuteJeq(instruction, ref state, ref ip, ref gas, reg, cstDiff);
                                 break;
                         }
                     }
@@ -865,6 +948,84 @@ namespace Raptor
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static unsafe double ReadOperandC(double* reg, nint cstDiff, Instruction instruction)
+        {
+            // Bit 31 of instruction.Value is bit 8 of C (0 = register, 1 = constant).
+            // Arithmetic right shift by 31 yields 0 (register) or -1 (constant).
+            // Low 8 bits of C ((Value >> 23) & 255) are the verified index into the selected table.
+            nint mask = (int)instruction.Value >> 31;
+            double* src = (double*)((nint)reg + (cstDiff & mask));
+            return src[(instruction.Value >> 23) & 255];
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static unsafe double ReadOperandC(double* reg, double* cst, uint c)
+        {
+            return c < 256 ? reg[c] : cst[c - 256];
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe VMPanicException CreateGasExceeded(uint* ip, uint* instPtr) =>
+            new VMPanicException(
+                VMStatus.GasExceeded,
+                (int)(ip - instPtr - 1),
+                "VM ran out of instruction gas before finishing"
+            );
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe VMPanicException CreateStackOverflow(uint* ip, uint* instPtr) =>
+            new VMPanicException(
+                VMStatus.StackOverflow,
+                (int)(ip - instPtr - 1),
+                "Call stack overflow"
+            );
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe VMPanicException CreateDivByZero(uint* ip, uint* instPtr) =>
+            new VMPanicException(
+                VMStatus.DivisionByZero,
+                (int)(ip - instPtr - 1),
+                "Division by zero"
+            );
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe VMPanicException CreateModByZero(uint* ip, uint* instPtr) =>
+            new VMPanicException(
+                VMStatus.DivisionByZero,
+                (int)(ip - instPtr - 1),
+                "Modulo by zero"
+            );
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe VMPanicException CreateOutOfMemory(uint* ip, uint* instPtr) =>
+            new VMPanicException(
+                VMStatus.OutOfMemory,
+                (int)(ip - instPtr - 1),
+                "VM heap ran out of memory"
+            );
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe VMPanicException CreateNullArray(uint* ip, uint* instPtr) =>
+            new VMPanicException(
+                VMStatus.HostError,
+                (int)(ip - instPtr - 1),
+                "Null reference exception: array pointer is null"
+            );
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe VMPanicException CreateIndexOutOfBounds(
+            uint* ip,
+            uint* instPtr,
+            double rawIndex,
+            uint arrayLen
+        ) =>
+            new VMPanicException(
+                VMStatus.HostError,
+                (int)(ip - instPtr - 1),
+                $"Index out of bounds exception: index {rawIndex} is out of bounds for array of length {arrayLen}"
+            );
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static unsafe bool ExecuteLoadC(
             Instruction instruction,
             ref VMState state,
@@ -886,9 +1047,8 @@ namespace Raptor
             double* cst
         )
         {
-            byte a = instruction.A;
-            byte b = (byte)instruction.B;
-            Reg(reg, a) = Reg(reg, b);
+            double val = reg[(byte)instruction.B];
+            reg[instruction.A] = val;
             return true;
         }
 
@@ -925,16 +1085,13 @@ namespace Raptor
         public static unsafe bool ExecuteJump(
             Instruction instruction,
             ref VMState state,
-            ref uint* ip
+            ref uint* ip,
+            ref ulong gas
         )
         {
-            if (state.Gas <= 1)
-                throw new VMPanicException(
-                    VMStatus.GasExceeded,
-                    (int)(ip - state.InstPtr - 1),
-                    "VM ran out of instruction gas before finishing"
-                );
-            state.Gas--;
+            if (gas == 0)
+                throw CreateGasExceeded(ip, state.InstPtr);
+            gas--;
             ip += instruction.sBx25 - 1;
             return true;
         }
@@ -944,15 +1101,18 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             ref uint* ip,
+            ref ulong gas,
+            ref double* reg,
             VirtualMachine vm
         )
         {
             uint methodIndex = instruction.Bx;
-            if ((vm._methods[methodIndex] & 0x80000000) != 0)
+            if ((state.MethodTablePtr[methodIndex] & 0x80000000) != 0)
             {
                 byte start = instruction.A;
-                state.RegPtr += start;
+                state.RegPtr = reg + start;
                 state.Ip = ip;
+                state.Gas = gas + 1;
                 var managedPtr = vm._managedHostMethodsArray[methodIndex];
                 if (managedPtr != null)
                 {
@@ -962,11 +1122,13 @@ namespace Raptor
                 {
                     vm._registeredHostMethodsArray[methodIndex](ref state);
                 }
-                state.RegPtr -= start;
+                reg = state.RegPtr - start;
+                state.RegPtr = reg;
+                gas = state.Gas > 1 ? state.Gas - 1 : 0;
             }
             else
             {
-                ExecuteCall(instruction, ref state, ref ip);
+                ExecuteCall(instruction, ref state, ref ip, ref gas, ref reg);
             }
         }
 
@@ -974,30 +1136,23 @@ namespace Raptor
         public static unsafe bool ExecuteCall(
             Instruction instruction,
             ref VMState state,
-            ref uint* ip
+            ref uint* ip,
+            ref ulong gas,
+            ref double* reg
         )
         {
-            if (state.Gas <= 1)
-                throw new VMPanicException(
-                    VMStatus.GasExceeded,
-                    (int)(ip - state.InstPtr - 1),
-                    "VM ran out of instruction gas before finishing"
-                );
-            state.Gas--;
+            if (gas == 0)
+                throw CreateGasExceeded(ip, state.InstPtr);
+            gas--;
             if (state.CallStackPtr >= state.CallStackLimit)
-            {
-                throw new VMPanicException(
-                    VMStatus.StackOverflow,
-                    (int)(ip - state.InstPtr - 1),
-                    "Call stack overflow"
-                );
-            }
+                throw CreateStackOverflow(ip, state.InstPtr);
             byte start = instruction.A;
             uint methodIndex = instruction.Bx;
-            int currentPcIndex = (int)(ip - state.InstPtr);
-            StackFrame frame = new StackFrame(currentPcIndex, state.RegPtr);
+            // ip >= state.InstPtr always; unsigned byte-delta >> 2 avoids signed-div fixup.
+            int currentPcIndex = (int)((nuint)((byte*)ip - (byte*)state.InstPtr) >> 2);
+            StackFrame frame = new StackFrame(currentPcIndex, reg);
             CallStackPush(ref state.CallStackPtr, frame);
-            state.RegPtr += start;
+            reg += start;
 
             ip = state.InstPtr + (int)state.MethodTablePtr[methodIndex];
             return true;
@@ -1007,18 +1162,26 @@ namespace Raptor
         public static unsafe bool ExecuteReturn(
             Instruction instruction,
             ref VMState state,
-            ref uint* ip
+            ref uint* ip,
+            ref double* reg
         )
         {
             byte start = instruction.A;
             byte end = (byte)instruction.B;
-            byte count = (byte)(end - start);
-            for (uint i = 0; i <= count; i++)
+            if (start == end)
             {
-                Reg(state.RegPtr, i) = Reg(state.RegPtr, start + i);
+                reg[0] = reg[start];
+            }
+            else
+            {
+                byte count = (byte)(end - start);
+                for (uint i = 0; i <= count; i++)
+                {
+                    reg[i] = reg[start + i];
+                }
             }
             StackFrame frame = CallStackPop(ref state.CallStackPtr);
-            state.RegPtr = frame.PreviousRegPtr;
+            reg = frame.PreviousRegPtr;
             ip = state.InstPtr + frame.ReturnPC;
 
             return true;
@@ -1029,14 +1192,13 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte a = instruction.A;
             ushort b = instruction.B;
             double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
+            double valC = ReadOperandC(reg, cstDiff, instruction);
             Reg(reg, a) = valB + valC;
             return true;
         }
@@ -1046,14 +1208,13 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte a = instruction.A;
             ushort b = instruction.B;
             double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
+            double valC = ReadOperandC(reg, cstDiff, instruction);
             Reg(reg, a) = valB - valC;
             return true;
         }
@@ -1063,14 +1224,13 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte a = instruction.A;
             ushort b = instruction.B;
             double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
+            double valC = ReadOperandC(reg, cstDiff, instruction);
             Reg(reg, a) = valB * valC;
             return true;
         }
@@ -1081,27 +1241,20 @@ namespace Raptor
             ref VMState state,
             uint* ip,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte a = instruction.A;
             ushort b = instruction.B;
             double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
+            double valC = ReadOperandC(reg, cstDiff, instruction);
             if (valC == 0.0)
-            {
-                throw new VMPanicException(
-                    VMStatus.DivisionByZero,
-                    (int)(ip - state.InstPtr - 1),
-                    "Division by zero"
-                );
-            }
+                throw CreateDivByZero(ip, state.InstPtr);
             Reg(reg, a) = valB / valC;
             return true;
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static unsafe bool ExecutePow(
             Instruction instruction,
             ref VMState state,
@@ -1112,13 +1265,12 @@ namespace Raptor
             byte a = instruction.A;
             ushort b = instruction.B;
             double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
+            double valC = ReadOperandC(reg, cst, instruction.C);
             Reg(reg, a) = Math.Pow(valB, valC);
             return true;
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static unsafe bool ExecuteMod(
             Instruction instruction,
             ref VMState state,
@@ -1130,16 +1282,9 @@ namespace Raptor
             byte a = instruction.A;
             ushort b = instruction.B;
             double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
+            double valC = ReadOperandC(reg, cst, instruction.C);
             if (valC == 0.0)
-            {
-                throw new VMPanicException(
-                    VMStatus.DivisionByZero,
-                    (int)(ip - state.InstPtr - 1),
-                    "Modulo by zero"
-                );
-            }
+                throw CreateModByZero(ip, state.InstPtr);
             Reg(reg, a) = valB % valC;
             return true;
         }
@@ -1150,17 +1295,17 @@ namespace Raptor
             ref VMState state,
             ref uint* ip,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
-            byte a = instruction.A;
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
-            bool comparison = valB == valC;
-            bool expected = (a != 0);
-            if (comparison == expected)
+            double valB = Reg(reg, instruction.B);
+            double valC = ReadOperandC(reg, cstDiff, instruction);
+            if ((instruction.Value & (0xFFu << 7)) == 0)
+            {
+                if (valB != valC)
+                    ip++;
+            }
+            else if (valB == valC)
             {
                 ip++;
             }
@@ -1173,18 +1318,17 @@ namespace Raptor
             ref VMState state,
             ref uint* ip,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
-            byte a = instruction.A;
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
-            bool comparison = valB < valC;
-
-            bool expected = (a != 0);
-            if (comparison == expected)
+            double valB = Reg(reg, instruction.B);
+            double valC = ReadOperandC(reg, cstDiff, instruction);
+            if ((instruction.Value & (0xFFu << 7)) == 0)
+            {
+                if (!(valB < valC))
+                    ip++;
+            }
+            else if (valB < valC)
             {
                 ip++;
             }
@@ -1197,17 +1341,17 @@ namespace Raptor
             ref VMState state,
             ref uint* ip,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
-            byte a = instruction.A;
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
-            bool comparison = valB <= valC;
-            bool expected = (a != 0);
-            if (comparison == expected)
+            double valB = Reg(reg, instruction.B);
+            double valC = ReadOperandC(reg, cstDiff, instruction);
+            if ((instruction.Value & (0xFFu << 7)) == 0)
+            {
+                if (!(valB <= valC))
+                    ip++;
+            }
+            else if (valB <= valC)
             {
                 ip++;
             }
@@ -1215,43 +1359,30 @@ namespace Raptor
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static unsafe void ExecuteFusedBranch(
-            bool comparison,
-            byte expected,
-            ref VMState state,
-            ref uint* ip,
-            double* reg,
-            double* cst
-        )
-        {
-            if (state.Gas <= 1)
-                throw new VMPanicException(
-                    VMStatus.GasExceeded,
-                    (int)(ip - state.InstPtr - 1),
-                    "VM ran out of instruction gas before finishing"
-                );
-            state.Gas--;
-            Instruction payload = new Instruction(*ip++);
-            if (comparison != (expected != 0))
-            {
-                ip += payload.sBx25;
-            }
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static unsafe bool ExecuteJlt(
             Instruction instruction,
             ref VMState state,
             ref uint* ip,
+            ref ulong gas,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
-            ExecuteFusedBranch(valB < valC, instruction.A, ref state, ref ip, reg, cst);
+            if (gas == 0)
+                throw CreateGasExceeded(ip, state.InstPtr);
+            gas--;
+            double valB = Reg(reg, instruction.B);
+            double valC = ReadOperandC(reg, cstDiff, instruction);
+            Instruction payload = new Instruction(*ip++);
+            if ((instruction.Value & (0xFFu << 7)) == 0)
+            {
+                if (valB < valC)
+                    ip += payload.sBx25;
+            }
+            else if (!(valB < valC))
+            {
+                ip += payload.sBx25;
+            }
             return true;
         }
 
@@ -1260,15 +1391,26 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             ref uint* ip,
+            ref ulong gas,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
-            ExecuteFusedBranch(valB <= valC, instruction.A, ref state, ref ip, reg, cst);
+            if (gas == 0)
+                throw CreateGasExceeded(ip, state.InstPtr);
+            gas--;
+            double valB = Reg(reg, instruction.B);
+            double valC = ReadOperandC(reg, cstDiff, instruction);
+            Instruction payload = new Instruction(*ip++);
+            if ((instruction.Value & (0xFFu << 7)) == 0)
+            {
+                if (valB <= valC)
+                    ip += payload.sBx25;
+            }
+            else if (!(valB <= valC))
+            {
+                ip += payload.sBx25;
+            }
             return true;
         }
 
@@ -1277,15 +1419,26 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             ref uint* ip,
+            ref ulong gas,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
-            ExecuteFusedBranch(valB == valC, instruction.A, ref state, ref ip, reg, cst);
+            if (gas == 0)
+                throw CreateGasExceeded(ip, state.InstPtr);
+            gas--;
+            double valB = Reg(reg, instruction.B);
+            double valC = ReadOperandC(reg, cstDiff, instruction);
+            Instruction payload = new Instruction(*ip++);
+            if ((instruction.Value & (0xFFu << 7)) == 0)
+            {
+                if (valB == valC)
+                    ip += payload.sBx25;
+            }
+            else if (valB != valC)
+            {
+                ip += payload.sBx25;
+            }
             return true;
         }
 
@@ -1301,6 +1454,7 @@ namespace Raptor
             }
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static unsafe bool ExecutePrint(
             Instruction instruction,
             ref VMState state,
@@ -1335,6 +1489,7 @@ namespace Raptor
             return true;
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static unsafe bool ExecutePrintA(
             Instruction instruction,
             ref VMState state,
@@ -1354,6 +1509,7 @@ namespace Raptor
             return true;
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static unsafe bool ExecuteHalt(
             Instruction instruction,
             ref VMState state,
@@ -1373,12 +1529,12 @@ namespace Raptor
             double* cst
         )
         {
-            byte a = instruction.A;
-            state.RngState ^= state.RngState << 13;
-            state.RngState ^= state.RngState >> 17;
-            state.RngState ^= state.RngState << 5;
-            double result = state.RngState * 2.3283064365386963e-10;
-            Reg(reg, a) = result;
+            uint x = state.RngState;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            state.RngState = x;
+            Reg(reg, instruction.A) = x * 2.3283064365386963e-10;
             return true;
         }
 
@@ -1429,54 +1585,42 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             ref uint* ip,
+            ref ulong gas,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
-            if (state.Gas <= 1)
-                throw new VMPanicException(
-                    VMStatus.GasExceeded,
-                    (int)(ip - state.InstPtr - 1),
-                    "VM ran out of instruction gas before finishing"
-                );
-            state.Gas--;
+            if (gas == 0)
+                throw CreateGasExceeded(ip, state.InstPtr);
+            gas--;
             byte index = instruction.A;
-            ushort max = instruction.B;
-            ushort step = instruction.C;
-
             double valIndex = Reg(reg, index);
-            double valMax = max < 256 ? Reg(reg, max) : cst[max - 256];
-            double valStep = step < 256 ? Reg(reg, step) : cst[step - 256];
+            double valMax = Reg(reg, instruction.B);
+            double valStep = ReadOperandC(reg, cstDiff, instruction);
             valIndex += valStep;
             Reg(reg, index) = valIndex;
             Instruction secondInst = new Instruction(*ip++);
             byte condition = secondInst.A;
-            bool conditionMet = false;
-            switch (condition)
+            bool conditionMet;
+            if (condition == 0)
             {
-                case 0:
-                    conditionMet = (valIndex < valMax);
-                    break;
-                case 1:
-                    conditionMet = (valIndex > valMax);
-                    break;
-                case 2:
-                    conditionMet = (valIndex <= valMax);
-                    break;
-                case 3:
-                    conditionMet = (valIndex >= valMax);
-                    break;
-                case 4:
-                    conditionMet = (valIndex == valMax);
-                    break;
-                case 5:
-                    conditionMet = (valIndex != valMax);
-                    break;
+                conditionMet = valIndex < valMax;
+            }
+            else
+            {
+                conditionMet = condition switch
+                {
+                    1 => valIndex > valMax,
+                    2 => valIndex <= valMax,
+                    3 => valIndex >= valMax,
+                    4 => valIndex == valMax,
+                    5 => valIndex != valMax,
+                    _ => false,
+                };
             }
             if (conditionMet)
             {
-                int jumpOffset = secondInst.sBx17;
-                ip += jumpOffset;
+                ip += secondInst.sBx17;
             }
             return true;
         }
@@ -1515,13 +1659,7 @@ namespace Raptor
                     break;
             }
             if (currAddress == 0xFFFFFFFF || blockSize < requiredBytes)
-            {
-                throw new VMPanicException(
-                    VMStatus.OutOfMemory,
-                    (int)(ip - state.InstPtr - 1),
-                    "VM heap ran out of memory"
-                );
-            }
+                throw CreateOutOfMemory(ip, state.InstPtr);
 
             if (blockSize >= requiredBytes + 8)
             {
@@ -1551,10 +1689,10 @@ namespace Raptor
                 *(uint*)(state.HeapPtr + currAddress) = blockSize;
                 Reg(reg, pointerAddress) = (double)(ulong)(state.HeapPtr + currAddress + 4);
             }
-            double* bodyPtr = (double*)(state.HeapPtr + currAddress + 4);
-            for (uint i = 0; i < valSize; i++)
+            byte* bodyPtr = state.HeapPtr + currAddress + 4;
+            if (valSizeBytes > 0)
             {
-                bodyPtr[i] = 0.0;
+                Unsafe.InitBlockUnaligned(bodyPtr, 0, valSizeBytes);
             }
             return true;
         }
@@ -1614,40 +1752,33 @@ namespace Raptor
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint FastTruncateNonNegativeIndex(double rawIndex) =>
+            Sse2.IsSupported
+                ? (uint)Sse2.ConvertToInt32WithTruncation(Vector128.CreateScalarUnsafe(rawIndex))
+                : (uint)rawIndex;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static unsafe bool ExecuteSetArray(
             Instruction instruction,
             ref VMState state,
             uint* ip,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte pointerAddress = instruction.A;
             ushort index = instruction.B;
-            ushort value = instruction.C;
             double rawIndex = Reg(reg, index);
-            double valValue = value < 256 ? Reg(reg, value) : cst[value - 256];
+            double valValue = ReadOperandC(reg, cstDiff, instruction);
             byte* destinationPtr = (byte*)(ulong)Reg(reg, pointerAddress);
             if (destinationPtr == null)
-            {
-                throw new VMPanicException(
-                    VMStatus.HostError,
-                    (int)(ip - state.InstPtr - 1),
-                    "Null reference exception: array pointer is null"
-                );
-            }
+                throw CreateNullArray(ip, state.InstPtr);
             uint totalBytes = *(uint*)(destinationPtr - 4);
-            uint arrayLen = totalBytes >= 4 ? (totalBytes - 4) / 8 : 0;
+            uint arrayLen = totalBytes >= 4 ? (totalBytes - 4) >> 3 : 0;
             if (rawIndex < 0 || rawIndex >= arrayLen)
-            {
-                throw new VMPanicException(
-                    VMStatus.HostError,
-                    (int)(ip - state.InstPtr - 1),
-                    $"Index out of bounds exception: index {rawIndex} is out of bounds for array of length {arrayLen}"
-                );
-            }
-            uint valIndex = (uint)rawIndex;
-            *(double*)(destinationPtr + (valIndex) * 8) = valValue;
+                throw CreateIndexOutOfBounds(ip, state.InstPtr, rawIndex, arrayLen);
+            uint valIndex = FastTruncateNonNegativeIndex(rawIndex);
+            *(double*)(destinationPtr + (valIndex * 8)) = valValue;
             return true;
         }
 
@@ -1657,34 +1788,21 @@ namespace Raptor
             ref VMState state,
             uint* ip,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte pointerAddress = instruction.A;
             ushort index = instruction.B;
-            ushort value = instruction.C;
             double rawIndex = Reg(reg, index);
-            double valValue = value < 256 ? Reg(reg, value) : cst[value - 256];
+            double valValue = ReadOperandC(reg, cstDiff, instruction);
             byte* destinationPtr = (byte*)(ulong)Reg(reg, pointerAddress);
             if (destinationPtr == null)
-            {
-                throw new VMPanicException(
-                    VMStatus.HostError,
-                    (int)(ip - state.InstPtr - 1),
-                    "Null reference exception: array pointer is null"
-                );
-            }
+                throw CreateNullArray(ip, state.InstPtr);
             uint totalBytes = *(uint*)(destinationPtr - 4);
             uint arrayLen = totalBytes >= 4 ? totalBytes - 4 : 0;
             if (rawIndex < 0 || rawIndex >= arrayLen)
-            {
-                throw new VMPanicException(
-                    VMStatus.HostError,
-                    (int)(ip - state.InstPtr - 1),
-                    $"Index out of bounds exception: index {rawIndex} is out of bounds for array of length {arrayLen}"
-                );
-            }
-            uint valIndex = (uint)rawIndex;
+                throw CreateIndexOutOfBounds(ip, state.InstPtr, rawIndex, arrayLen);
+            uint valIndex = FastTruncateNonNegativeIndex(rawIndex);
             *(destinationPtr + valIndex) = (byte)valValue;
             return true;
         }
@@ -1695,33 +1813,20 @@ namespace Raptor
             ref VMState state,
             uint* ip,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte destination = instruction.A;
             ushort register = instruction.B;
             byte* addressPtr = (byte*)(ulong)Reg(reg, register);
             if (addressPtr == null)
-            {
-                throw new VMPanicException(
-                    VMStatus.HostError,
-                    (int)(ip - state.InstPtr - 1),
-                    "Null reference exception: array pointer is null"
-                );
-            }
-            ushort c = instruction.C;
-            double rawIndex = c < 256 ? Reg(reg, c) : cst[c - 256];
+                throw CreateNullArray(ip, state.InstPtr);
+            double rawIndex = ReadOperandC(reg, cstDiff, instruction);
             uint totalBytes = *(uint*)(addressPtr - 4);
-            uint arrayLen = totalBytes >= 4 ? (totalBytes - 4) / 8 : 0;
+            uint arrayLen = totalBytes >= 4 ? (totalBytes - 4) >> 3 : 0;
             if (rawIndex < 0 || rawIndex >= arrayLen)
-            {
-                throw new VMPanicException(
-                    VMStatus.HostError,
-                    (int)(ip - state.InstPtr - 1),
-                    $"Index out of bounds exception: index {rawIndex} is out of bounds for array of length {arrayLen}"
-                );
-            }
-            uint valIndex = (uint)rawIndex;
+                throw CreateIndexOutOfBounds(ip, state.InstPtr, rawIndex, arrayLen);
+            uint valIndex = FastTruncateNonNegativeIndex(rawIndex);
 
             Reg(reg, destination) = *(double*)(addressPtr + (valIndex * 8));
             return true;
@@ -1733,33 +1838,20 @@ namespace Raptor
             ref VMState state,
             uint* ip,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte destination = instruction.A;
             ushort register = instruction.B;
             byte* addressPtr = (byte*)(ulong)Reg(reg, register);
             if (addressPtr == null)
-            {
-                throw new VMPanicException(
-                    VMStatus.HostError,
-                    (int)(ip - state.InstPtr - 1),
-                    "Null reference exception: array pointer is null"
-                );
-            }
-            ushort c = instruction.C;
-            double rawIndex = c < 256 ? Reg(reg, c) : cst[c - 256];
+                throw CreateNullArray(ip, state.InstPtr);
+            double rawIndex = ReadOperandC(reg, cstDiff, instruction);
             uint totalBytes = *(uint*)(addressPtr - 4);
             uint arrayLen = totalBytes >= 4 ? totalBytes - 4 : 0;
             if (rawIndex < 0 || rawIndex >= arrayLen)
-            {
-                throw new VMPanicException(
-                    VMStatus.HostError,
-                    (int)(ip - state.InstPtr - 1),
-                    $"Index out of bounds exception: index {rawIndex} is out of bounds for array of length {arrayLen}"
-                );
-            }
-            uint valIndex = (uint)rawIndex;
+                throw CreateIndexOutOfBounds(ip, state.InstPtr, rawIndex, arrayLen);
+            uint valIndex = FastTruncateNonNegativeIndex(rawIndex);
 
             Reg(reg, destination) = *(addressPtr + valIndex);
             return true;
@@ -1770,14 +1862,12 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte a = instruction.A;
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
+            double valB = Reg(reg, instruction.B);
+            double valC = ReadOperandC(reg, cstDiff, instruction);
             Reg(reg, a) = (double)((long)valB & (long)valC);
             return true;
         }
@@ -1787,14 +1877,12 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte a = instruction.A;
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
+            double valB = Reg(reg, instruction.B);
+            double valC = ReadOperandC(reg, cstDiff, instruction);
             Reg(reg, a) = (double)((long)valB | (long)valC);
             return true;
         }
@@ -1804,14 +1892,12 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte a = instruction.A;
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
+            double valB = Reg(reg, instruction.B);
+            double valC = ReadOperandC(reg, cstDiff, instruction);
             Reg(reg, a) = (double)((long)valB ^ (long)valC);
             return true;
         }
@@ -1821,14 +1907,12 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte a = instruction.A;
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
+            double valB = Reg(reg, instruction.B);
+            double valC = ReadOperandC(reg, cstDiff, instruction);
             Reg(reg, a) = (double)((long)valB << (int)valC);
             return true;
         }
@@ -1838,14 +1922,12 @@ namespace Raptor
             Instruction instruction,
             ref VMState state,
             double* reg,
-            double* cst
+            nint cstDiff
         )
         {
             byte a = instruction.A;
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
-            ushort c = instruction.C;
-            double valC = c < 256 ? Reg(reg, c) : cst[c - 256];
+            double valB = Reg(reg, instruction.B);
+            double valC = ReadOperandC(reg, cstDiff, instruction);
             Reg(reg, a) = (double)((long)valB >> (int)valC);
             return true;
         }
@@ -1860,19 +1942,12 @@ namespace Raptor
         )
         {
             byte a = instruction.A;
-            ushort b = instruction.B;
-            double valB = Reg(reg, b);
+            double valB = Reg(reg, instruction.B);
             byte* ptr = (byte*)(ulong)valB;
             if (ptr == null)
-            {
-                throw new VMPanicException(
-                    VMStatus.HostError,
-                    (int)(ip - state.InstPtr - 1),
-                    "Null reference exception: array pointer is null"
-                );
-            }
+                throw CreateNullArray(ip, state.InstPtr);
             uint sizeInBytes = *(uint*)(ptr - 4);
-            Reg(reg, a) = (double)((sizeInBytes - 4) / 8);
+            Reg(reg, a) = (double)((sizeInBytes - 4) >> 3);
             return true;
         }
     }
